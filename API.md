@@ -1,229 +1,166 @@
-# Scanner API
+# API
 
-One endpoint. Everything else in the application is UI or ingest.
+All endpoints live under `/api/v1`, are public (no auth) and throttled to 60 requests per minute.
+Everything returns JSON wrapped in `data`. Validation errors come back as `422` with an `errors` object.
 
-```
-POST /api/vulns/check
-```
+## Check a version
 
-## Authentication
+`GET /api/v1/check?product=wordpress&version=6.9.2&vendor=wordpress`
 
-Sanctum bearer token, issued per scan host.
+| Param | Required | Notes |
+|---|---|---|
+| `product` | yes | CPE product (NVD) or package name (OSV) |
+| `version` | yes | version to check |
+| `vendor` | no | CPE vendor / purl namespace, OSV mostly has none so leave it out for packages |
+| `ecosystem` | no | OSV ecosystem, e.g. `npm`, `PyPI`, `Packagist` |
+| `include_low_confidence` | no | `1` / `0`, default `0`. Also return matches from ranges where the source named the product but gave no versions (see [confidence](#confidence)) |
 
-```
-Authorization: Bearer 1|O77LnzVevd7pQ...
-```
-
-Tokens are created in the web UI (`/tokens`) or via `scan-host:create`. The
-plain-text value is shown once and is not recoverable afterwards.
-
-The `sanctum` guard is bound to the `scan_hosts` provider and `sanctum.guard` is
-empty, so a browser session or a token belonging to any other model will not
-authenticate this endpoint. A token whose scan host has `is_active = false` is
-rejected.
-
-Failure modes:
-
-| Condition | Status |
-| --- | --- |
-| Missing or malformed token | 401 |
-| Token revoked, or host deactivated | 401 |
-| Validation failure | 422 |
-| Rate limit exceeded | 429 |
-
-## Request
+Names are matched exactly, use [products](#search-products) to find the right spelling.
 
 ```json
 {
-  "tenant_id": "p1234",
-  "min_cvss_score": 7,
-  "severity": ["high", "critical"],
-  "confidence": "bounded",
-  "components": [
+  "data": {
+    "vendor": "wordpress",
+    "product": "wordpress",
+    "ecosystem": null,
+    "version": "6.9.2",
+    "vulnerable": true,
+    "vulnerability_count": 1,
+    "recommended_version": "6.9.5",
+    "vulnerabilities": [
+      {
+        "id": "CVE-2026-1000",
+        "source": "nvd",
+        "aliases": ["GHSA-aaaa-bbbb-cccc"],
+        "description": "...",
+        "cvss_score": 9.8,
+        "severity": "CRITICAL",
+        "known_exploited": true,
+        "confidence": "high",
+        "fixed_in": "6.9.5",
+        "affected_range": {
+          "type": "a",
+          "ecosystem": null,
+          "package_manager": null,
+          "vendor": "wordpress",
+          "product": "wordpress",
+          "version_incl_start": "6.9",
+          "version_excl_start": null,
+          "version_incl_end": null,
+          "version_excl_end": "6.9.5",
+          "version_scope": "range",
+          "plugs_into": null
+        }
+      }
+    ]
+  }
+}
+```
+
+- `fixed_in` is the exclusive end of the matched range, `null` when no fix is known (e.g. OSV `last_affected` only)
+- `recommended_version` is the lowest version that fixes every high confidence match, `null` when there is none or any of them has no fix
+- a record with several matching ranges is listed once
+- withdrawn (OSV) and rejected (NVD) records are ignored
+- the same issue from NVD and OSV shows up twice, link them through `aliases`
+
+### Confidence
+
+Every range has a `version_scope`:
+
+| `version_scope` | Meaning | In `check` |
+|---|---|---|
+| `range` | bounds come from the source; all bounds null means every version (e.g. OSV `introduced: 0` with no fix) | always |
+| `any` | NVD CPE version `*` with no bounds, NVD named the product but not which versions (mostly old, never re-analyzed CVEs) | only with `include_low_confidence=1`, `confidence: "low"` |
+| `na` | NVD CPE version `-` (not applicable) with no bounds | never |
+
+When a record has both a `range` and an `any` range matching, the `range` one wins.
+
+NVD configurations with a top-level `AND` ("vulnerable X running on / with Y") don't produce ranges for the platform node. The platform goes into `plugs_into` instead. A platform node is one with no vulnerable matches, or, in older NVD data that marks both sides vulnerable, one with no version info while another node has some.
+
+### Batch
+
+`POST /api/v1/check/batch` checks up to 100 packages at once, handy for feeding it a lockfile / SBOM.
+
+```json
+{
+  "packages": [
+    { "product": "lodash", "version": "4.17.20", "ecosystem": "npm" },
+    { "vendor": "openssl", "product": "openssl", "version": "3.0.7" }
+  ]
+}
+```
+
+`include_low_confidence` goes next to `packages` and applies to the whole batch. Returns `data` as a list of check results in the same order.
+
+## Vulnerability details
+
+`GET /api/v1/vulnerabilities/{id}`
+
+`id` is any CVE / GHSA / OSV id. Returns every record for it from all sources, plus records that list it as an alias and records aliased by those.
+So `CVE-X` also returns the GHSA advisory that aliases it and vice versa. Withdrawn / rejected records are included here, check `status`.
+`404` when nothing is found.
+
+```json
+{
+  "data": [
     {
-      "vendor": "automattic",
-      "product": "akismet",
-      "version": "5.3.1",
-      "local_id": "wp-content/plugins/akismet"
+      "id": "CVE-2026-2000",
+      "source": "nvd",
+      "aliases": [],
+      "description": "Remote code execution.",
+      "cvss": { "score": 7.5, "severity": "HIGH", "vector": "CVSS:3.1/...", "version": "3.1" },
+      "weaknesses": ["CWE-94"],
+      "references": [],
+      "status": "Analyzed",
+      "known_exploited": false,
+      "published_at": "2026-01-01T00:00:00+00:00",
+      "last_modified_at": "2026-01-02T00:00:00+00:00",
+      "affected": [ { "...": "same shape as affected_range above" } ]
     }
   ]
 }
 ```
 
-| Field | Rules |
-| --- | --- |
-| `tenant_id` | nullable, string, max 64 |
-| `min_cvss_score` | nullable, numeric, 0–10 |
-| `severity` | nullable, array of `low`\|`medium`\|`high`\|`critical` (case-insensitive) |
-| `confidence` | nullable, `bounded`\|`all` (case-insensitive), default `all` |
-| `components` | required, array, 1–2000 entries |
-| `components[].vendor` | required, string, max 191 |
-| `components[].product` | required, string, max 191 |
-| `components[].version` | required, string, max 64 |
-| `components[].local_id` | nullable, string, max 191 |
+## List vulnerabilities
 
-`tenant_id` identifies a tenant directory on a hosting panel. It is free-form —
-there is no `pXXXX` format requirement — and omitting it is the correct
-behaviour for a standalone install.
+`GET /api/v1/vulnerabilities?product=nginx&severity=HIGH`
 
-`min_cvss_score` and `severity` filter the `vulnerable` array before it's
-returned; they never affect `unmatched`. Both apply to the CVE as a whole, not
-to an individual match, and combine as an AND when both are given. A CVE with
-no CVSS score at all (common for pre-2015 NVD entries) never satisfies either
-filter and is excluded whenever one is active — it's a known-severity filter,
-not an "assume the worst" one.
+Paginated, newest `published_at` first, same record shape as details. Withdrawn / rejected records are left out.
 
-`confidence: "bounded"` drops findings whose `confidence` would otherwise come
-back `unbounded` (see the `confidence` field below), keeping only matches
-against a real, structured version range. Use it to cut the pre-2015-NVD noise
-out of a report entirely instead of filtering it client-side. The default,
-`"all"`, is today's behaviour — both tiers are reported.
+| Param | Notes |
+|---|---|
+| `vendor`, `product`, `ecosystem` | only records with an affected range matching all given values |
+| `severity` | `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` |
+| `known_exploited` | `1` / `0` (CISA KEV) |
+| `published_since` | date, e.g. `2026-01-01` |
+| `per_page` | 1-100, default 25 |
+| `page` | page number |
 
-`local_id` is opaque passthrough. The server never reads or matches on it; it is
-echoed back on every result so the caller can correlate findings with its own
-inventory.
+Pagination info is in `links` and `meta` (standard Laravel paginator).
 
-`vendor` and `product` are matched case-insensitively. CPE names are lowercase by
-spec, and both sides are folded before lookup.
+## Search products
 
-## Response
+`GET /api/v1/products?q=opens&ecosystem=npm`
+
+Case-insensitive prefix search on product name (`q` at least 2 characters, `ecosystem` optional). Returns up to 25 vendor / product / ecosystem combos, most vulnerabilities first.
 
 ```json
 {
-  "tenant_id": "p1234",
-  "vulnerable": [
-    {
-      "vendor": "automattic",
-      "product": "akismet",
-      "local_id": "wp-content/plugins/akismet",
-      "installed_version": "5.3.1",
-      "cve_id": "CVE-2026-0001",
-      "cvss_score": 9.8,
-      "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
-      "cvss_severity": "CRITICAL",
-      "confidence": "bounded"
-    }
-  ],
-  "unmatched": [
-    {
-      "vendor": "acme",
-      "product": "widget",
-      "version": "1.2.0",
-      "local_id": "plugins/widget"
-    }
-  ],
-  "checked_at": "2026-08-02T11:28:14+00:00"
+  "data": [
+    { "vendor": "openssl", "product": "openssl", "ecosystem": null, "vulnerability_count": 312 }
+  ]
 }
 ```
 
-`tenant_id` is echoed as sent, including `null`.
+## Version comparison
 
-`vulnerable` contains one entry per component/CVE pair. A CVE that matches a
-component through several CPE ranges is reported once for that component.
+Versions are compared by `App\Services\VersionComparator`, one ruleset for all ecosystems:
 
-Some CVEs only apply when two components are both present — e.g. a plugin
-that requires a specific CMS as its platform. For those, `vulnerable` reports
-the component that's actually vulnerable (the one with a real version range,
-or at minimum an ambiguous but genuine "any version" claim), not the
-platform-requirement component, and only once every such requirement is
-satisfied somewhere in the submitted inventory. If nothing in a satisfied
-group is more than a platform requirement, nothing is reported for it — a
-component is never named as vulnerable on the strength of a CPE entry that
-NVD itself marked "not applicable". See schema.md's
-[Matching](schema.md#matching).
+- epoch first (`1:2.0` > `9.9`)
+- numeric release segment, zero padded (`1.0` == `1.0.0`, `1.9` < `1.10`)
+- pre-releases before the release: `dev` < `alpha`/`a` < `beta`/`b` < `pre`/`preview`/`m` < unknown words < `rc`/`c`
+- after the release: numbers (`2.30-1`) and `post`/`patch`/`p`/`sp`/`r`
+- a lone trailing letter is a post-release (`1.1.1a` > `1.1.1`, openssl style)
+- leading `v`, case and `+build` metadata are ignored
 
-`confidence` is `bounded` (the CVE's CPE entry names a real version range) or
-`unbounded` (no version range at all — NVD's CPE data doesn't scope which
-versions are affected, so this is reported against every installed version of
-the product as a precaution). `unbounded` skews toward CVEs older than NVD's
-structured version-range fields (roughly pre-2015) where the real fix version,
-if any, only exists in the free-text description — treat these as worth a
-manual look rather than an automatic finding. A third internal tier,
-`platform`, is never returned here; see schema.md's
-[Matching](schema.md#matching) for what it means and why it's suppressed
-instead of reported.
-
-`unmatched` lists components with no `cpe_map` entry. It is not an error — it
-means no mapping exists yet. Vendor, product, and version are echoed as sent —
-vendor/product keep the caller's original casing. Only the vendor/product pair
-is recorded in `unmatched_lookups` (version is not, since the table tracks
-distinct pairs with an incrementing hit count rather than individual
-installs), which is the coverage worklist surfaced by `nvd:unmatched` and on
-the admin dashboard.
-
-A component that resolves to a product with no matching CVE range appears in
-neither array.
-
-## Rate limits
-
-30 requests per minute, keyed by `tenant_id` when present and by client IP
-otherwise.
-
-Keying on the tenant rather than the token is deliberate: a fleet may share one
-scanner token across many tenants, and keying on the token would put every
-tenant into a single budget. One tenant exhausting its budget does not affect
-another on the same token.
-
-Because the key comes from the request body, a client can widen its own
-throughput by varying `tenant_id`. Authentication is the gate; the limiter
-provides per-tenant fairness, not abuse prevention.
-
-Behind a reverse proxy, `TRUSTED_PROXIES` must be set or the IP fallback
-collapses every standalone install into one bucket. See
-[deployment.md](deployment.md).
-
-## Examples
-
-Panel host, one tenant directory:
-
-```bash
-curl -X POST https://rozhanitsy.example.com/api/vulns/check \
-  -H "Authorization: Bearer $SCAN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json" \
-  -d '{
-    "tenant_id": "p1234",
-    "components": [
-      { "vendor": "automattic", "product": "akismet",     "version": "5.3.1", "local_id": "plugins/akismet" },
-      { "vendor": "wordpress",  "product": "wordpress",   "version": "6.4.2", "local_id": "core" }
-    ]
-  }'
-```
-
-Standalone install, no tenant:
-
-```bash
-curl -X POST https://rozhanitsy.example.com/api/vulns/check \
-  -H "Authorization: Bearer $SCAN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json" \
-  -d '{"components":[{"vendor":"nginx","product":"nginx","version":"1.24.0"}]}'
-```
-
-Only critical and high severity findings:
-
-```bash
-curl -X POST https://rozhanitsy.example.com/api/vulns/check \
-  -H "Authorization: Bearer $SCAN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json" \
-  -d '{
-    "severity": ["high", "critical"],
-    "components": [{ "vendor": "nginx", "product": "nginx", "version": "1.24.0" }]
-  }'
-```
-
-Validation error:
-
-```json
-{
-  "message": "The components field is required.",
-  "errors": { "components": ["The components field is required."] }
-}
-```
-
-## Batching
-
-Send one request per tenant directory with the whole inventory, not one request
-per component. The 2000-entry cap is the intended working size; matching cost
-does not scale with the number of components.
+Ecosystem specific rules (debian `~`, rpm, maven qualifiers) aren't implemented yet.
